@@ -2,8 +2,15 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from cnki_mcp_server import PaperRegistry, _clean_article_html, _is_cnki_url, _online_read_params
+from cnki_mcp_server import (
+    BrowserPool,
+    PaperRegistry,
+    _clean_article_html,
+    _is_cnki_url,
+    _online_read_params,
+)
 
 
 class CoreTests(unittest.TestCase):
@@ -36,6 +43,67 @@ class CoreTests(unittest.TestCase):
         ])
         self.assertEqual(params["filename"], "A")
         self.assertEqual(params["invoice"], "token")
+
+
+class BrowserPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_release_page_closes_context_only_after_last_active_page(self):
+        pool = BrowserPool()
+        context = MagicMock()
+        context.close = AsyncMock()
+        pool._context = context
+        pool._active_pages = 2
+        first_page = MagicMock()
+        first_page.close = AsyncMock()
+        second_page = MagicMock()
+        second_page.close = AsyncMock()
+
+        with patch.object(pool, "_release_profile_lock") as release_lock:
+            await pool.release_page(first_page)
+            self.assertEqual(pool._active_pages, 1)
+            context.close.assert_not_awaited()
+            release_lock.assert_not_called()
+
+            await pool.release_page(second_page)
+            self.assertEqual(pool._active_pages, 0)
+            context.close.assert_awaited_once()
+            release_lock.assert_called_once()
+            self.assertIsNone(pool._context)
+
+    async def test_create_context_releases_profile_lock_when_launch_fails(self):
+        pool = BrowserPool()
+        chromium = MagicMock()
+        chromium.launch_persistent_context = AsyncMock(
+            side_effect=RuntimeError("browser launch failed")
+        )
+        pool._playwright = MagicMock(chromium=chromium)
+
+        with (
+            patch.object(pool, "_acquire_profile_lock", new=AsyncMock()) as acquire_lock,
+            patch.object(pool, "_release_profile_lock") as release_lock,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "browser launch failed"):
+                await pool._create_context()
+
+        acquire_lock.assert_awaited_once()
+        release_lock.assert_called_once()
+
+    async def test_release_page_still_releases_context_when_page_close_fails(self):
+        pool = BrowserPool()
+        context = MagicMock()
+        context.close = AsyncMock()
+        pool._context = context
+        pool._active_pages = 1
+        page = MagicMock()
+        page.close = AsyncMock(side_effect=RuntimeError("page close failed"))
+
+        with patch.object(pool, "_release_profile_lock") as release_lock:
+            with self.assertRaisesRegex(RuntimeError, "page close failed"):
+                await pool.release_page(page)
+
+        self.assertEqual(pool._active_pages, 0)
+        context.close.assert_awaited_once()
+        release_lock.assert_called_once()
+        self.assertIsNone(pool._context)
 
 
 if __name__ == "__main__":

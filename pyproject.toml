@@ -1,6 +1,6 @@
 [project]
 name = "cnki-research-mcp"
-version = "0.2.1"
+version = "0.2.2"
 description = "CNKI research MCP for HUST institutional SSO and authorized full-text reading"
 requires-python = ">=3.10"
 dependencies = [

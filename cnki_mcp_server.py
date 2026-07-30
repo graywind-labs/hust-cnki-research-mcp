@@ -43,6 +43,7 @@ PROFILE_DIR = Path(
     os.environ.get("CNKI_PROFILE_DIR", str(APP_DATA_DIR / "browser-profile"))
 ).expanduser().resolve()
 REGISTRY_FILE = APP_DATA_DIR / "paper-registry.json"
+PROFILE_LOCK_FILE = APP_DATA_DIR / "browser-profile-use.lock"
 
 
 def _is_cnki_url(value: str) -> bool:
@@ -184,11 +185,69 @@ class BrowserPool:
         )
         self._channel = os.environ.get("CNKI_BROWSER_CHANNEL", "chrome").strip() or None
         self._executable_path = os.environ.get("CNKI_BROWSER_EXECUTABLE", "").strip() or None
+        self._active_pages = 0
+        self._profile_lock_handle = None
+
+    async def _acquire_profile_lock(self) -> None:
+        """Serialize use of the persistent profile across MCP server processes."""
+        if self._profile_lock_handle is not None:
+            return
+
+        PROFILE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        timeout = float(os.environ.get("CNKI_PROFILE_LOCK_TIMEOUT", "120"))
+        deadline = time.monotonic() + max(timeout, 1.0)
+
+        while True:
+            handle = open(PROFILE_LOCK_FILE, "a+b")
+            try:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                handle.seek(0)
+
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._profile_lock_handle = handle
+                return
+            except (OSError, BlockingIOError):
+                handle.close()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "CNKI 专用浏览器档案正被另一个 MCP 请求占用，"
+                        "等待释放超时。请稍后重试。"
+                    )
+                await asyncio.sleep(0.25)
+
+    def _release_profile_lock(self) -> None:
+        handle = self._profile_lock_handle
+        self._profile_lock_handle = None
+        if handle is None:
+            return
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
 
     async def _create_context(self) -> BrowserContext:
         if self._playwright is None:
             self._playwright = await async_playwright().start()
         PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        await self._acquire_profile_lock()
         browser_selector = (
             {"executable_path": self._executable_path}
             if self._executable_path
@@ -201,14 +260,18 @@ class BrowserPool:
         ]
         if os.environ.get("CNKI_DIRECT", "true").lower() not in {"0", "false", "no"}:
             launch_args.append("--no-proxy-server")
-        context = await self._playwright.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
-            headless=self._headless,
-            accept_downloads=True,
-            user_agent=random.choice(USER_AGENTS),
-            **browser_selector,
-            args=launch_args,
-        )
+        try:
+            context = await self._playwright.chromium.launch_persistent_context(
+                user_data_dir=str(PROFILE_DIR),
+                headless=self._headless,
+                accept_downloads=True,
+                user_agent=random.choice(USER_AGENTS),
+                **browser_selector,
+                args=launch_args,
+            )
+        except Exception:
+            self._release_profile_lock()
+            raise
         await context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
         )
@@ -235,9 +298,23 @@ class BrowserPool:
             if self._context is None:
                 self._context = await self._create_context()
             self._last_used = now
+            try:
+                page = await self._context.new_page()
+            except Exception:
+                await self._close_internal()
+                raise
+            self._active_pages += 1
+            return page
 
-        page = await self._context.new_page()
-        return page
+    async def release_page(self, page: Page) -> None:
+        """Close a tool page and release the shared profile when the request ends."""
+        try:
+            await page.close()
+        finally:
+            async with self._lock:
+                self._active_pages = max(0, self._active_pages - 1)
+                if self._active_pages == 0:
+                    await self._close_internal()
 
     async def _close_internal(self):
         if self._context is not None:
@@ -246,6 +323,8 @@ class BrowserPool:
             except Exception:
                 pass
             self._context = None
+        self._active_pages = 0
+        self._release_profile_lock()
 
     async def close(self):
         async with self._lock:
@@ -1057,7 +1136,7 @@ async def search_cnki(
     except Exception as e:
         result = {"isError": True, "error": str(e), "papers": []}
     finally:
-        await page.close()
+        await browser_pool.release_page(page)
 
     await ctx.report_progress(progress=100, total=100)
     if result.get("isError"):
@@ -1088,7 +1167,7 @@ async def get_paper_detail(
     except Exception as e:
         result = {"isError": True, "error": str(e), "paper": paper}
     finally:
-        await page.close()
+        await browser_pool.release_page(page)
 
     result["paper"] = paper
     await ctx.report_progress(progress=100, total=100)
@@ -1116,7 +1195,7 @@ async def read_paper_fulltext(
     except Exception as e:
         result = {"isError": True, "error": str(e), "login_required": True}
     finally:
-        await page.close()
+        await browser_pool.release_page(page)
 
     if result.get("isError"):
         result["paper"] = paper
@@ -1158,7 +1237,7 @@ async def get_login_status(
     except Exception as e:
         return {"isError": True, "error": str(e), "profile_dir": str(PROFILE_DIR)}
     finally:
-        await page.close()
+        await browser_pool.release_page(page)
 
 
 @mcp.tool()
@@ -1183,7 +1262,7 @@ async def download_paper_pdf(
     except Exception as e:
         result = {"isError": True, "error": str(e), "paper": paper}
     finally:
-        await page.close()
+        await browser_pool.release_page(page)
 
     result.pop("url", None)
     result["paper"] = paper
@@ -1220,7 +1299,7 @@ async def get_paper_bibtex(
     except Exception as e:
         return {"isError": True, "error": str(e), "paper": paper}
     finally:
-        await page.close()
+        await browser_pool.release_page(page)
 
     if bib_result.get("isError"):
         await ctx.error(f"官方导出失败: {bib_result.get('error')}")
@@ -1276,7 +1355,7 @@ async def find_best_match(
     except Exception as e:
         result = {"isError": True, "error": str(e)}
     finally:
-        await page.close()
+        await browser_pool.release_page(page)
 
     await ctx.report_progress(progress=100, total=100)
     return result
